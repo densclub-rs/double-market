@@ -1,0 +1,483 @@
+#!/bin/bash
+# Compatible with macOS system Bash (3.2).
+set -eo pipefail
+
+current_color= update_color= unknown_color=
+accent= detail= resource_label= resource_link= reset= error= err_reset=
+if [[ -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; then
+    if [[ -t 1 ]]; then
+        accent=$'\033[38;5;109m'
+        detail=$'\033[38;5;245m'
+        resource_label=$'\033[38;5;139m'
+        resource_link=$'\033[38;5;110m'
+        current_color=$'\033[38;5;108m'
+        update_color=$'\033[38;5;167m'
+        unknown_color=$'\033[38;5;180m'
+        reset=$'\033[0m'
+    fi
+    if [[ -t 2 ]]; then
+        error=$'\033[38;5;138m'
+        err_reset=$'\033[0m'
+    fi
+fi
+
+tool=double-homebrew-integration
+repository=https://github.com/densclub-rs/double-market
+goal=homebrew-installation-and-maintenance
+artifacts="$repository/blob/HEAD/goals/installation-tool-for-platform/$goal"
+
+commands=(install update upgrade-selected schedule-enable schedule-disable status)
+
+describe() {
+    local name=$1 stage summary
+    case "$name" in
+        install) stage=S03; summary='Reuse or install Homebrew, verify its prefix and initialize the user catalog.' ;;
+        schedule-enable) stage=S04; summary='Schedule daily Homebrew and catalog upgrades at 11:00 local time.' ;;
+        schedule-disable) stage=S04; summary='Disable the Double and legacy DomT4 user schedules.' ;;
+        status) stage=S05; summary='Show schedule state, Homebrew version and installed/available catalog versions with update status.' ;;
+        update) stage=S04; summary='Update Homebrew and tap metadata.' ;;
+        upgrade-selected) stage=S07; summary='Upgrade installed formulae and casks selected in the user catalog.' ;;
+    esac
+    printf '  %s%-17s%s %s %s(%s)%s\n' "$accent" "$name" "$reset" "$summary" "$detail" "$stage" "$reset"
+}
+
+usage() {
+    printf '%sUsage:%s %s [OPTION]... COMMAND [CATALOG]\n' "$accent" "$reset" "$tool"
+    printf 'Install and maintain Homebrew on macOS.\n\nCommands:\n'
+    local name
+    for name in "${commands[@]}"; do describe "$name"; done
+    cat <<'HELP'
+
+Options:
+  -h, --help       display this help and exit
+      --explain    show a synopsis and goal references for COMMAND or the whole CLI
+  -n, --dry-run    print shell commands for COMMAND without running Homebrew or
+                   writing files; package upgrades include installed-name guards
+      --           end option processing
+
+Only upgrade-selected takes a CATALOG argument. The default is
+double-homebrew-packages.conf in DOUBLE_STATE_DIR (default: ~/.local/state/double).
+Use one "formula NAME" or "cask NAME" per line. First use creates a commented
+template. Set BREW_BIN to select an absolute brew executable. For launchd use
+absolute paths. Enabling replaces an active DomT4 schedule with one daily job
+that runs update and then upgrade-selected. Disabling preserves catalogs and logs.
+Set NO_COLOR to disable terminal colors.
+
+Examples:
+  double-homebrew-integration --explain
+  double-homebrew-integration update --explain
+  double-homebrew-integration --dry-run upgrade-selected
+HELP
+}
+
+fail() { printf '%s%s: %s%s\n' "$error" "$tool" "$*" "$err_reset" >&2; exit 1; }
+mode=run
+operands=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --explain) requested=explain ;;
+        -n|--dry-run) requested=dry ;;
+        --) shift; operands+=("$@"); break ;;
+        -*) fail "unknown option: $1 (try --help)" ;;
+        *) operands+=("$1"); shift; continue ;;
+    esac
+    [[ $mode == run || $mode == "$requested" ]] || fail "choose either --explain or --dry-run"
+    mode=$requested
+    shift
+done
+set -- "${operands[@]}"
+command_name=${1:-}
+case "$command_name" in
+    '') [[ $mode != run ]] || { usage; exit 0; } ;;
+    help) usage; exit 0 ;;
+    install|update|schedule-enable|schedule-disable|status) [[ $# == 1 ]] || fail "unexpected arguments for $command_name" ;;
+    upgrade-selected) [[ $# -le 2 ]] || fail "expected at most one catalog path" ;;
+    *) fail "unknown command: $command_name (try --help)" ;;
+esac
+if [[ $mode == explain ]]; then
+    printf '%s%s%s — Homebrew installation and catalog-based maintenance on macOS.\n' "$accent" "$tool" "$reset"
+    anchor=brewkeep
+    case "$command_name" in
+        '') for name in "${commands[@]}"; do describe "$name"; done ;;
+        install) describe install; anchor=stage-s03 ;;
+        update|schedule-enable|schedule-disable) describe "$command_name"; anchor=stage-s04 ;;
+        status) describe status; anchor=stage-s05 ;;
+        upgrade-selected) describe upgrade-selected; anchor=stage-s07 ;;
+    esac
+    printf '\n'
+    reference_format='%s%-10s  %s%s%s\n'
+    printf "$reference_format" "$resource_label" Repository "$resource_link" "$repository" "$reset"
+    printf "$reference_format" "$resource_label" Goal "$resource_link" "$artifacts/$goal.md" "$reset"
+    printf "$reference_format" "$resource_label" Plan "$resource_link" "$artifacts/plan.md#$anchor" "$reset"
+    exit 0
+fi
+[[ $# -gt 0 ]] || fail "--dry-run requires a command"
+shift
+
+# Quote each argument independently so previews preserve spaces and shell syntax.
+print_command() {
+    printf '%s%q' "$accent" "$1"
+    shift
+    if [[ $# -gt 0 ]]; then printf ' %q' "$@"; fi
+    printf '%s\n' "$reset"
+}
+
+run_command() {
+    if [[ $mode == dry ]]; then print_command "$@"; else "$@"; fi
+}
+
+[[ $(uname -s) == Darwin ]] || fail "This CLI supports macOS."
+case $(uname -m) in
+    arm64) native_brew=/opt/homebrew/bin/brew ;;
+    x86_64) native_brew=/usr/local/bin/brew ;;
+    *) fail "Unsupported macOS architecture" ;;
+esac
+brew_bin=${BREW_BIN:-$(type -P brew || true)}
+brew_bin=${brew_bin:-$native_brew}
+[[ $brew_bin == /* ]] || fail "An absolute Homebrew executable path is required"
+
+state_root=${DOUBLE_STATE_DIR:-$HOME/.local/state/double}
+default_catalog=$state_root/double-homebrew-packages.conf
+
+# Share multi-command operations with the preview, including temporary paths
+# that are allocated only at execution time. Arguments become $1, $2, etc.
+shell_steps() {
+    local steps
+    steps=$(cat)
+    if [[ $mode == dry ]]; then
+        printf '(\nset -e\nset --'
+        if [[ $# -gt 0 ]]; then printf ' %q' "$@"; fi
+        printf '\n%s\n)\n' "$steps"
+    else
+        /bin/bash -e -c "$steps" "$tool" "$@" <&3
+    fi
+}
+
+ensure_default_catalog() {
+    if [[ ! -e $default_catalog && ! -L $default_catalog ]]; then
+        shell_steps "$state_root" "$default_catalog" 3<&0 <<'STEPS'
+umask 077
+mkdir -p "$1"
+template=$(mktemp "$1/.double-homebrew-packages.XXXXXXXX")
+trap 'rm -f "$template"' EXIT
+cat > "$template" <<'CATALOG'
+# Add one installed Homebrew package per line. Uncomment an example to select it.
+# formula jq
+# cask visual-studio-code
+CATALOG
+if ln -h "$template" "$2"; then
+    printf 'Created catalog: %s\n' "$2"
+else
+    test -f "$2"
+fi
+STEPS
+        [[ $mode != dry ]] || return 0
+    fi
+    [[ -f $default_catalog && -r $default_catalog ]] || fail "Cannot read catalog: $default_catalog"
+}
+
+if [[ $mode == run && -n $accent ]]; then describe "$command_name"; fi
+
+if [[ $command_name == install ]]; then
+    if [[ ! -e $brew_bin && ! -L $brew_bin ]]; then
+        [[ $brew_bin == "$native_brew" ]] || fail "Requested Homebrew executable is missing: $brew_bin"
+        shell_steps 3<&0 <<'STEPS'
+installer=$(mktemp -t double-homebrew-install)
+trap 'rm -f "$installer"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --output "$installer" https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
+/bin/bash "$installer"
+STEPS
+    fi
+    run_command "$brew_bin" --version
+    run_command "$brew_bin" --prefix
+    ensure_default_catalog
+    exit 0
+fi
+
+if [[ $command_name == update ]]; then
+    run_command "$brew_bin" update
+    exit 0
+fi
+
+domain=gui/$(id -u)
+label=org.densclub.double-homebrew-integration
+legacy_label=com.github.domt4.homebrew-autoupdate
+agents_dir=$HOME/Library/LaunchAgents
+plist=$agents_dir/$label.plist
+
+if [[ $command_name == schedule-enable || $command_name == schedule-disable ]]; then
+    cli_path=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}
+    if [[ $command_name == schedule-enable ]]; then
+        [[ -x $brew_bin ]] || fail "Install Homebrew before enabling the schedule"
+        [[ $state_root == /* ]] || fail "The scheduled Double state directory must be absolute"
+        ensure_default_catalog
+    fi
+    shell_steps "$command_name" "$domain" "$label" "$legacy_label" "$plist" "$cli_path" "$state_root" "$brew_bin" 3<&0 <<'STEPS'
+action=$1 domain=$2 label=$3 legacy=$4 plist=$5 cli=$6 state_root=$7 brew=$8
+service=$domain/$label
+old_service=$domain/$legacy
+old_plist=${plist%/*}/$legacy.plist
+launchctl print "$domain" >/dev/null
+loaded() { launchctl print "$1" >/dev/null 2>&1; }
+disabled() { [[ $overrides == *"\"$1\" => disabled"* ]]; }
+if [[ ! -d ${plist%/*} && $action == schedule-disable ]] && ! loaded "$service" && ! loaded "$old_service"; then exit 0; fi
+mkdir -p "${plist%/*}"
+lock=${plist%/*}/.double-homebrew-schedule.lock
+shlock -f "$lock" -p "$$" || { echo "Another schedule change is in progress." >&2; exit 1; }
+trap 'rm -f "$lock"' EXIT
+overrides=$(launchctl print-disabled "$domain")
+
+stop_job() {
+    launchctl disable "$1" || return 1
+    if loaded "$1"; then launchctl bootout "$1"; fi
+}
+
+if [[ $action == schedule-disable ]]; then
+    for job in "$old_service" "$service"; do
+        if loaded "$job" || [[ -f ${plist%/*}/${job##*/}.plist ]]; then stop_job "$job"; fi
+    done
+    exit 0
+fi
+
+umask 077
+mkdir -p "${plist%/*}" "$HOME/Library/Logs"
+tmp=$(mktemp "${plist%/*}/.double-homebrew.XXXXXXXX")
+trap 'rm -f "$tmp" "$lock"' EXIT
+plutil -create xml1 "$tmp"
+plutil -insert Label -string "$label" "$tmp"
+plutil -insert ProgramArguments -json '["/bin/bash","-c","\"$1\" update && exec \"$1\" upgrade-selected","double-homebrew"]' "$tmp"
+plutil -insert ProgramArguments.4 -string "$cli" "$tmp"
+plutil -insert StartCalendarInterval -json '{"Hour":11,"Minute":0}' "$tmp"
+plutil -insert EnvironmentVariables -dictionary "$tmp"
+plutil -insert EnvironmentVariables.BREW_BIN -string "$brew" "$tmp"
+plutil -insert EnvironmentVariables.DOUBLE_STATE_DIR -string "$state_root" "$tmp"
+log=$HOME/Library/Logs/double-homebrew-integration.log
+plutil -insert StandardOutPath -string "$log" "$tmp"
+plutil -insert StandardErrorPath -string "$log" "$tmp"
+plutil -lint "$tmp" >/dev/null
+
+# Preserve the old job until the new definition is ready. Retain both plists
+# and restore the old registration if launchd rejects the new one.
+already_loaded=false
+if loaded "$service"; then
+    cmp -s "$tmp" "$plist" || { echo "Schedule uses different settings; disable it before reconfiguring." >&2; exit 1; }
+    already_loaded=true
+fi
+old_loaded=false
+if loaded "$old_service"; then
+    [[ -r $old_plist ]] || { echo "Cannot restore legacy job: missing $old_plist" >&2; exit 1; }
+    old_loaded=true
+fi
+old_enabled=false
+if [[ -f $old_plist ]] && ! disabled "$legacy"; then old_enabled=true; fi
+if [[ $already_loaded == false ]]; then mv -f "$tmp" "$plist"; fi
+if [[ $old_loaded == true || $old_enabled == true ]]; then
+    if ! stop_job "$old_service"; then
+        if [[ $old_enabled == true ]]; then launchctl enable "$old_service"; fi
+        exit 1
+    fi
+fi
+if launchctl enable "$service" && { [[ $already_loaded == true ]] || launchctl bootstrap "$domain" "$plist"; }; then
+    launchctl print "$service" >/dev/null
+else
+    launchctl disable "$service"
+    if [[ $old_enabled == true || $old_loaded == true ]]; then launchctl enable "$old_service"; fi
+    if [[ $old_loaded == true ]]; then launchctl bootstrap "$domain" "$old_plist"; fi
+    exit 1
+fi
+STEPS
+    if [[ $mode == run ]]; then
+        if [[ $command_name == schedule-enable ]]; then echo "Schedule enabled: daily at 11:00."; else echo "Schedule disabled."; fi
+    fi
+    exit 0
+fi
+
+show_job() {
+    local job_label=$1 job_plist=$agents_dir/$1.plist job_info hour minute outcome
+    if [[ $mode == dry ]]; then
+        print_command launchctl print "$domain/$job_label"
+        if [[ -f $job_plist ]]; then
+            print_command plutil -extract StartCalendarInterval xml1 -o - "$job_plist"
+        fi
+        return
+    fi
+    if job_info=$(launchctl print "$domain/$job_label" 2>/dev/null); then
+        outcome=registered
+    elif [[ -f $job_plist ]]; then
+        outcome='configured, unloaded'
+    else
+        outcome='absent'
+    fi
+    if [[ $overrides == *"\"$job_label\" => disabled"* ]]; then outcome="$outcome, disabled"; fi
+    if [[ -r $job_plist ]] && hour=$(plutil -extract StartCalendarInterval.Hour raw "$job_plist" 2>/dev/null) &&
+        minute=$(plutil -extract StartCalendarInterval.Minute raw "$job_plist" 2>/dev/null); then
+        printf -v outcome '%s, calendar %02d:%02d' "$outcome" "$hour" "$minute"
+    fi
+    printf '%s%s%s  %s\n' "$resource_label" "$job_label" "$reset" "$outcome"
+    if [[ -n $job_info ]]; then
+        awk '/^[[:space:]]*(state|runs|last exit code) =/ {print; if ($1 == "last") exit}' <<< "$job_info"
+    fi
+}
+
+catalog=${1-"$default_catalog"}
+if [[ $command_name == status ]]; then
+    if [[ $mode == dry ]]; then
+        print_command launchctl print "$domain"
+        print_command launchctl print-disabled "$domain"
+    else
+        launchctl print "$domain" >/dev/null || fail "Cannot inspect user launchd domain $domain"
+        overrides=$(launchctl print-disabled "$domain")
+    fi
+    show_job "$label"
+    show_job "$legacy_label"
+    if [[ -r $plist ]]; then
+        scheduled_root=$(plutil -extract EnvironmentVariables.DOUBLE_STATE_DIR raw "$plist")
+        catalog=$scheduled_root/double-homebrew-packages.conf
+        brew_bin=$(plutil -extract EnvironmentVariables.BREW_BIN raw "$plist")
+    fi
+    if [[ $mode == dry || -x $brew_bin ]]; then
+        run_command "$brew_bin" --version
+    else
+        printf 'Homebrew unavailable: %s\n' "$brew_bin" >&2
+    fi
+    if [[ $mode != dry ]]; then printf '%sSelected applications%s  %s\n' "$resource_label" "$reset" "$catalog"; fi
+    if [[ ! -e $catalog ]]; then
+        if [[ $mode != dry ]]; then printf 'No catalog configured.\n'; fi
+        exit 0
+    fi
+elif [[ $catalog == "$default_catalog" ]]; then
+    ensure_default_catalog
+    if [[ $mode == dry && ! -e $catalog && ! -L $catalog ]]; then exit 0; fi
+fi
+[[ -f $catalog && -r $catalog ]] || fail "Cannot read catalog: $catalog"
+
+# Validate the entire selection before passing any package name to Homebrew.
+entries=()
+token='[a-z0-9][a-z0-9@+._-]*'
+valid_name="^($token/$token/)?$token$"
+line_number=0
+while IFS= read -r line || [[ -n $line ]]; do
+    line_number=$((line_number + 1))
+    line=${line%$'\r'}
+    read -r kind name extra <<< "${line%%#*}"
+    [[ -n $kind ]] || continue
+    if [[ $kind != formula && $kind != cask || ! $name =~ $valid_name || -n $extra ]]; then
+        fail "$catalog:$line_number: expected 'formula NAME' or 'cask NAME'"
+    fi
+    for entry in "${entries[@]}"; do
+        [[ $entry != "$kind $name" ]] || continue 2
+    done
+    entries+=("$kind $name")
+done < "$catalog"
+
+if [[ ${#entries[@]} == 0 ]]; then
+    if [[ $mode != dry ]]; then printf '%sCatalog is empty; nothing to upgrade.%s\n' "$detail" "$reset"; fi
+    exit 0
+fi
+
+if [[ $command_name == status ]]; then
+    export HOMEBREW_NO_AUTO_UPDATE=1
+    # Homebrew supplies version ordering, formula revisions and installed receipts.
+    # Named cask upgrades also consider self-updating apps (e.g. VS Code).
+    info_filter='
+        if $kind == "formula" then
+            .formulae[0] | select((.installed | type) == "array") |
+            [([.installed[].version] | join(", ")),
+             (.versions.stable + (if .revision > 0 then "_" + (.revision | tostring) else "" end)),
+             .outdated, .pinned]
+        else
+            .casks[0] | select(has("installed")) |
+            [.installed, .version, .outdated, .pinned]
+        end |
+        select((.[1] | type) == "string" and (.[2] | type) == "boolean") |
+        [(if .[0] == null or .[0] == "" then "-" else .[0] end), .[1],
+         (if .[2] then "need-to-update" else "up-to-date" end),
+         (if .[3] then "pinned" else "-" end)] | @tsv'
+    print_status_row() {
+        local tint
+        case "$5" in
+            up-to-date*) tint=$current_color ;;
+            need-to-update*) tint=$update_color ;;
+            unknown*) tint=$unknown_color ;;
+            *) tint=$detail ;;
+        esac
+        printf '  %s%-8s%s %s%-25s%s %-16s %-16s %s%s%s\n' \
+            "$detail" "$1" "$reset" "$accent" "$2" "$reset" "$3" "$4" "$tint" "$5" "$reset"
+    }
+    if [[ $mode != dry ]]; then
+        printf '  %s%-8s %-25s %-16s %-16s %s%s\n' "$detail" Type Package Installed Available Status "$reset"
+    fi
+    version_errors=0
+    for entry in "${entries[@]}"; do
+        kind=${entry%% *} name=${entry#* }
+        info=("$brew_bin" info --json=v2 "--$kind" "$name")
+        outdated=("$brew_bin" outdated --cask --greedy --json=v2 "$name")
+        if [[ $mode == dry ]]; then
+            print_command "${info[@]}"
+            if [[ $kind == cask ]]; then print_command "${outdated[@]}"; fi
+            continue
+        fi
+        if ! fields=$("${info[@]}" | jq -er --arg kind "$kind" "$info_filter"); then
+            print_status_row "$kind" "$name" '-' '-' 'unknown'
+            version_errors=1
+            continue
+        fi
+        IFS=$'\t' read -r installed available status pin <<< "$fields"
+        if [[ $installed == - ]]; then
+            status=not-installed
+        elif [[ $kind == cask ]]; then
+            code=0
+            result=$("${outdated[@]}") || code=$?
+            # brew outdated returns 1 when a named item is outdated, also on errors.
+            if (( code <= 1 )) && count=$(jq -er '.casks | arrays | length' <<< "$result"); then
+                case "$code:$count" in
+                    0:0) status=up-to-date ;;
+                    0:1|1:1) status=need-to-update ;;
+                    *) status=unknown ;;
+                esac
+            else
+                status=unknown
+            fi
+        fi
+        if [[ $status == unknown ]]; then version_errors=1; fi
+        if [[ $pin == pinned ]]; then status="$status (pinned)"; fi
+        print_status_row "$kind" "$name" "$installed" "$available" "$status"
+    done
+    exit "$version_errors"
+fi
+
+run_command export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+status=0
+for kind in formula cask; do
+    inventory_loaded=false
+    for entry in "${entries[@]}"; do
+        [[ ${entry%% *} == "$kind" ]] || continue
+        name=${entry#* }
+        if [[ $inventory_loaded == false ]]; then
+            if [[ $mode == dry ]]; then
+                printf 'installed=$(%q list --%s --full-name -1) || exit 1\n' "$brew_bin" "$kind"
+            else
+                installed=$("$brew_bin" list "--$kind" --full-name -1) || fail "Cannot read installed $kind inventory"
+            fi
+            inventory_loaded=true
+        fi
+        if [[ $mode == dry ]]; then
+            printf 'if grep -Fxq -- %q <<< "$installed"; then\n  ' "$name"
+            print_command "$brew_bin" upgrade "--$kind" "$name"
+            printf 'fi\n'
+            continue
+        fi
+        if ! grep -Fxq -- "$name" <<< "$installed"; then
+            printf 'Skipping %s %s (not installed under this identifier)\n' "$kind" "$name"
+            continue
+        fi
+        printf '%sChecking %s %s%s\n' "$accent" "$kind" "$name" "$reset"
+        if ! "$brew_bin" upgrade "--$kind" "$name" </dev/null; then
+            printf 'Upgrade check or operation failed for %s %s\n' "$kind" "$name" >&2
+            status=1
+        fi
+    done
+done
+exit "$status"

@@ -22,8 +22,8 @@ derived-from:
 
 - Goal: [Homebrew Installation and Maintenance](./homebrew-installation-and-maintenance.md#homebrew-installation-and-maintenance).
 - Parent goal: [Software delivery channels](../installation-tool-for-platform.md#installation-tool-for-platform).
-- Current state: prior authorized inspection reported Homebrew 7.0.8 at `/opt/homebrew/bin/brew` on macOS 26.6.2 arm64; installation health and update policy have not been established.
-- Target state: suitable reused or installed Homebrew, with an explicitly chosen, verified own-maintenance method and usable instructions.
+- Current state: prior authorized inspection reported Homebrew 7.0.8 at `/opt/homebrew/bin/brew` on macOS 26.6.2 arm64; the [completed realization](./_realizations/2026-10-23T18-23-11/realization.md) subsequently verified a daily 11:00 update-only job. Application enrollment is the new scope.
+- Target state: suitable reused or installed Homebrew, with an explicitly chosen, verified own-maintenance method, per-install application upgrade choices and an optional bulk offer for the current inventory.
 - Success criteria: current context qualified, own-update behavior established, existing configuration preserved, no unapproved upgrades of managed software.
 - Constraints: research only; no host changes, installers, taps, updates or scheduling executed. Background automation is optional. Linux is a future supported-platform path, not a selected host.
 
@@ -163,6 +163,24 @@ derived-from:
 - Plan element: [Plan S04](./plan.md#stage-s04)
 - Recommendation: keep-as-alternative
 
+### Application enrollment shared by both scheduling options
+
+In the installation workflow, confirm successful installation and identify the installed formula or cask. Ask whether to enable automatic upgrades for that application. Only an explicit yes adds its identifier to the previous selection. Declining, skipping or running without an answer leaves the selection intact. A caller or a dedicated installation command can own the prompt. Direct invocations of stock `brew install` outside that entry point would bypass it. Neither scheduling option supplies the installation prompt.
+
+For the optional bulk offer, build a snapshot of installed casks and user-requested formulae, distinguish dependencies, and show exact names and exceptions for review. Save only the accepted identifiers. A later installation requires its own decision. Preserve pins and flag self-updating casks, packages needing interactive privileges and possible changes to dependencies or dependents. Verify the effective selection, schedule and run logs separately. An empty selection must never produce an unqualified upgrade. [Homebrew manual](https://docs.brew.sh/Manpage)
+
+<a id="homebrew-domt4-selection"></a>
+
+### 3.8. Reuse DomT4 with an explicit package list
+
+The upstream interface supports a wall-clock schedule and `--upgrade --only=<names>` for formulae and casks. Check the installed version's help before selecting this path. Keep the 11:00 update and supply the full accepted list when it changes. Upstream documents replacing the job to change its list. Deletion removes configuration and logs, so planning must cover preserving evidence, restoring the prior job if replacement fails, and verifying registration and scope. Plain `--upgrade` would enroll future installations implicitly. This route reuses one scheduler at the cost of reconfiguring it after enrollment changes. Selectable in [S07](./plan.md#stage-s07). [DomT4 usage and list replacement](https://github.com/DomT4/homebrew-autoupdate#upgrade-only-specific-packages)
+
+<a id="homebrew-named-upgrade-job"></a>
+
+### 3.9. Keep DomT4 update-only and schedule named upgrades separately
+
+A proposed user LaunchAgent reads the approved list on each run. It skips empty lists and removed packages, previews named upgrades and records upgrades, skips and errors. If effects exceed the accepted scope, defer the affected item. This allows enrollment changes without replacing the 11:00 job. The additional runner needs its own scheduling, overlap handling, logging and verification. This is an alternative design for macOS with higher implementation cost. Selectable in [S07](./plan.md#stage-s07). No runner has been tested here. [Homebrew upgrade and dry-run semantics](https://docs.brew.sh/Manpage)
+
 ## 4. Comparison
 
 Assessments are engineering judgments for the current request, not measured outcomes or a final selection.
@@ -176,6 +194,8 @@ Assessments are engineering judgments for the current request, not measured outc
 | [Built-in command-triggered automatic update](#homebrew-opportunistic-update) | Context-dependent | See profile | See profile | See profile | See profile | include-in-plan |
 | [Third-party scheduled Homebrew update on macOS](#homebrew-domt4-autoupdate) | Context-dependent | See profile | See profile | See profile | See profile | keep-as-alternative |
 | [Native scheduler invoking a bounded Homebrew update](#homebrew-native-schedule) | Context-dependent | See profile | See profile | See profile | See profile | keep-as-alternative |
+| [DomT4 with explicit names](#homebrew-domt4-selection) | Existing macOS job | Job replacement on list changes | Interrupted replacement | Installed version support | One scheduler | Evaluate first |
+| [Separate named upgrades](#homebrew-named-upgrade-job) | Frequently changing selection | Additional runner | Concurrent jobs | Local implementation | Stable schedule and editable selection | Keep as alternative |
 
 macOS-desktop starting approach: inspect the selected desktop and qualify/reuse Homebrew if present and suitable, then choose explicit updates plus built-in command-triggered updating, or an independent scheduler if its convenience justifies the extra maintenance. The existence of a desired background option does not authorize enabling it. For absent installations, choose script or supported macOS package bootstrap before the same maintenance choice.
 
